@@ -3772,7 +3772,9 @@ mod tests {
         let fill = px(edge + 10.0, mid); // Esc interior, nothing underneath
         assert_eq!(fill, (128, 128, 128), "translucent fill over black");
         // The gap between Esc and the band shows the button sliding through.
-        assert_eq!(px(esc_right + spacing / 2.0, mid), fill, "band visible in the gap");
+        // That is the middle of the button, so sample above its label, whose
+        // glyphs depend on the installed fonts.
+        assert_eq!(px(esc_right + spacing / 2.0, H as f64 * 0.05 + 5.0), fill, "band visible in the gap");
         // Esc stays on top: where the band button passes under it, the pixel is
         // exactly the Esc-only fill, not the two fills stacked.
         assert_eq!(px(esc_right - 2.0, mid), fill, "esc opaque over the band");
