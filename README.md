@@ -553,7 +553,9 @@ is the typical use:
 Collapsed, the slider shows only its icon at its `Stretch` width. Tapping it
 expands it to `SliderStretch` slots, revealing a track with a handle at the
 current value. Dragging or tapping the track sets the value, and the slider
-collapses after 3 seconds without interaction. While a finger is on the
+collapses after 3 seconds without interaction. Holding the icon, or sliding
+straight off it on a layer that doesn't scroll, also opens the slider, and the
+same finger keeps adjusting it from the current value without lifting. While a finger is on the
 slider, scrolling and layer swipes are suspended.
 
 `SliderGet` runs every `Interval` seconds, so changes made elsewhere (volume
