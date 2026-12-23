@@ -2230,12 +2230,9 @@ fn real_main(drm: &mut DrmBackend, uinput: &mut UInputHandle<File>) {
         // once they have sat still long enough to be a hold rather than a tap
         // or the start of a scroll.
         let mut hold_wait_ms: Option<u64> = None;
-        // Two undecided fingers may be about to swipe layers.
-        let lone_finger = touches
-            .values()
-            .filter(|t| matches!(t, TouchState::Pending { .. }))
-            .count()
-            == 1;
+        // Only a finger alone on the bar may grab a slider: a second finger,
+        // undecided or already holding a key, means a multi-finger gesture.
+        let lone_finger = touches.len() == 1;
         for state in touches.values_mut() {
             let TouchState::Pending {
                 layer,
