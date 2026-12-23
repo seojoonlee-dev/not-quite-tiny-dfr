@@ -282,8 +282,15 @@ enum TouchState {
         velocity: f64,
     },
     /// Dragging an expanded slider: the finger owns the gesture (no scroll or
-    /// swipe can start from it) and its x maps straight to the value.
-    SliderDrag { layer: usize, btn: usize },
+    /// swipe can start from it). `grab` is `None` when the touch began on the
+    /// open track, where its x maps straight to the value. When the same touch
+    /// opened the slider, `grab` holds its last x and the unrounded value, and
+    /// the value moves along with the finger instead of jumping to it.
+    SliderDrag {
+        layer: usize,
+        btn: usize,
+        grab: Option<(f64, f64)>,
+    },
 }
 
 impl TouchState {
@@ -812,6 +819,47 @@ impl FunctionLayer {
             return clamp_low.then_some(0);
         }
         Some((((x - track_left) / track_width) * 100.0).round().clamp(0.0, 100.0) as i32)
+    }
+
+    fn is_slider(&self, btn: usize) -> bool {
+        matches!(
+            self.buttons.get(btn),
+            Some((_, b)) if matches!(b.image, ButtonImage::Slider(_))
+        )
+    }
+
+    /// Open the collapsed slider `btn` under a finger at `x` and hand it that
+    /// same touch, so it can be dragged without lifting.
+    fn grab_slider(&mut self, layer: usize, btn: usize, x: f64) -> Option<TouchState> {
+        let (_, button) = self.buttons.get_mut(btn)?;
+        let ButtonImage::Slider(s) = &button.image else {
+            return None;
+        };
+        let value = s.value as f64;
+        button.set_visual_active(false);
+        self.set_expanded(btn, true);
+        Some(TouchState::SliderDrag {
+            layer,
+            btn,
+            grab: Some((x, value)),
+        })
+    }
+
+    /// Move a grabbed slider's value by a finger travel of `dx`, at the open
+    /// track's scale. Clamping every step makes turning back at either end
+    /// take effect at once.
+    fn slider_value_by(
+        &self,
+        btn: usize,
+        value: f64,
+        dx: f64,
+        bar_width: f64,
+        style: &style::Style,
+    ) -> Option<f64> {
+        let (left, width) = self.button_screen_rect(btn, bar_width, style)?;
+        let (_, button) = self.buttons.get(btn)?;
+        let (_, track_width) = slider_track_rect(button, left, width);
+        (track_width > 0.0).then(|| (value + dx / track_width * 100.0).clamp(0.0, 100.0))
     }
 
     /// Apply a dragged slider value, returning the widget id whose set command
@@ -2167,7 +2215,7 @@ fn real_main(drm: &mut DrmBackend, uinput: &mut UInputHandle<File>) {
         let dragging: Vec<usize> = touches
             .values()
             .filter_map(|t| match *t {
-                TouchState::SliderDrag { layer, btn } => {
+                TouchState::SliderDrag { layer, btn, .. } => {
                     match &layers.get(layer)?.buttons.get(btn)?.1.image {
                         ButtonImage::Slider(s) => Some(s.id),
                         _ => None,
@@ -2182,6 +2230,9 @@ fn real_main(drm: &mut DrmBackend, uinput: &mut UInputHandle<File>) {
         // once they have sat still long enough to be a hold rather than a tap
         // or the start of a scroll.
         let mut hold_wait_ms: Option<u64> = None;
+        // Only a finger alone on the bar may grab a slider: a second finger,
+        // undecided or already holding a key, means a multi-finger gesture.
+        let lone_finger = touches.len() == 1;
         for state in touches.values_mut() {
             let TouchState::Pending {
                 layer,
@@ -2196,19 +2247,25 @@ fn real_main(drm: &mut DrmBackend, uinput: &mut UInputHandle<File>) {
             if (x - start_x).abs() > SCROLL_SLOP_PX {
                 continue;
             }
-            // A slider has no key to hold down: keep it Pending so a finger held
-            // still still resolves to expand-on-tap (see the Up handler) rather
-            // than a dead Held state that swallows the tap.
-            if matches!(
-                layers.get(layer).and_then(|l| l.buttons.get(btn)),
-                Some((_, b)) if matches!(b.image, ButtonImage::Slider(_))
-            ) {
+            // A slider has no key to hold down: a hold opens it and the finger
+            // goes straight on to drag it. Next to a second finger it stays
+            // Pending, which still resolves to expand-on-tap (see the Up
+            // handler).
+            let slider = layers.get(layer).is_some_and(|l| l.is_slider(btn));
+            if slider && !lone_finger {
                 continue;
             }
             let elapsed = at.elapsed().as_millis() as u64;
             if elapsed < HOLD_ACTIVATE_MS {
                 let wait = HOLD_ACTIVATE_MS - elapsed;
                 hold_wait_ms = Some(hold_wait_ms.map_or(wait, |w| w.min(wait)));
+                continue;
+            }
+            if slider {
+                if let Some(grabbed) = layers[layer].grab_slider(layer, btn, x) {
+                    *state = grabbed;
+                    needs_complete_redraw = true;
+                }
                 continue;
             }
             if btn < layers[layer].buttons.len() {
@@ -2235,7 +2292,7 @@ fn real_main(drm: &mut DrmBackend, uinput: &mut UInputHandle<File>) {
             let fingered: Vec<(usize, usize)> = touches
                 .values()
                 .filter_map(|t| match *t {
-                    TouchState::SliderDrag { layer, btn } => Some((layer, btn)),
+                    TouchState::SliderDrag { layer, btn, .. } => Some((layer, btn)),
                     _ => None,
                 })
                 .collect();
@@ -3147,6 +3204,7 @@ fn real_main(drm: &mut DrmBackend, uinput: &mut UInputHandle<File>) {
                                             TouchState::SliderDrag {
                                                 layer: active_layer,
                                                 btn,
+                                                grab: None,
                                             },
                                         );
                                     } else {
@@ -3292,6 +3350,23 @@ fn real_main(drm: &mut DrmBackend, uinput: &mut UInputHandle<File>) {
                                     ..
                                 } => {
                                     let crossed = (x - start_x).abs() > SCROLL_SLOP_PX;
+                                    // A lone finger sliding off a collapsed
+                                    // slider opens and drags it, unless the
+                                    // band scrolls: there it has to hold first.
+                                    if crossed && !multi {
+                                        let l = &mut layers[layer];
+                                        let grabbed = btn
+                                            .filter(|_| {
+                                                l.scroll_geometry(width as f64, &cfg.style)
+                                                    .is_none()
+                                            })
+                                            .and_then(|btn| l.grab_slider(layer, btn, x));
+                                        if let Some(grabbed) = grabbed {
+                                            *state = grabbed;
+                                            needs_complete_redraw = true;
+                                            continue;
+                                        }
+                                    }
                                     // With a second finger down, a horizontal
                                     // drag swipes layers; alone, it scrolls
                                     // the band.
@@ -3425,11 +3500,23 @@ fn real_main(drm: &mut DrmBackend, uinput: &mut UInputHandle<File>) {
                                         needs_complete_redraw = true;
                                     }
                                 }
-                                TouchState::SliderDrag { layer, btn } => {
+                                TouchState::SliderDrag { layer, btn, grab } => {
                                     let l = &mut layers[layer];
-                                    if let Some(v) =
-                                        l.slider_value_from_x(btn, x, width as f64, &cfg.style, true)
-                                    {
+                                    let w = width as f64;
+                                    let value = match grab {
+                                        Some((last_x, value)) => l
+                                            .slider_value_by(btn, value, x - last_x, w, &cfg.style)
+                                            .map(|value| {
+                                                *state = TouchState::SliderDrag {
+                                                    layer,
+                                                    btn,
+                                                    grab: Some((x, value)),
+                                                };
+                                                value.round() as i32
+                                            }),
+                                        None => l.slider_value_from_x(btn, x, w, &cfg.style, true),
+                                    };
+                                    if let Some(v) = value {
                                         if let Some((id, mute_arg)) = l.apply_slider_value(btn, v) {
                                             if let Some(arg) = mute_arg {
                                                 widget_rt.set_slider_mute(id, arg);
@@ -3545,7 +3632,7 @@ fn real_main(drm: &mut DrmBackend, uinput: &mut UInputHandle<File>) {
                                 TouchState::Pending { .. } => {}
                                 // Lifting off a slider restarts its idle
                                 // countdown from now.
-                                TouchState::SliderDrag { layer, btn } => {
+                                TouchState::SliderDrag { layer, btn, .. } => {
                                     layers[layer].touch_slider(btn);
                                 }
                                 TouchState::Scroll {
@@ -3899,6 +3986,30 @@ mod tests {
         // slider has no mute command, so the mute arg is always None.
         assert_eq!(layer.apply_slider_value(1, 30), Some((0, None)));
         assert_eq!(layer.apply_slider_value(1, 30), None);
+    }
+
+    #[test]
+    fn grabbed_slider_opens_and_follows_the_finger() {
+        let style = Style::default();
+        let mut layer = slider_layer();
+        let btn = (0..layer.buttons.len()).find(|&i| layer.is_slider(i)).unwrap();
+        layer.apply_slider_value(btn, 40);
+        let Some(TouchState::SliderDrag { grab: Some((x, value)), .. }) =
+            layer.grab_slider(0, btn, 500.0)
+        else {
+            panic!("the touch should own the slider");
+        };
+        assert!(layer.is_expanded(btn));
+        assert_eq!((x, value), (500.0, 40.0), "opening must not move the value");
+        let (left, width) = layer.button_screen_rect(btn, W as f64, &style).unwrap();
+        let (_, track) = slider_track_rect(&layer.buttons[btn].1, left, width);
+        let by = |v, dx| layer.slider_value_by(btn, v, dx, W as f64, &style).unwrap();
+        assert!((by(40.0, track / 4.0) - 65.0).abs() < 1e-9);
+        assert_eq!(by(40.0, -track), 0.0);
+        // Overshooting an end is forgotten, so turning back acts at once.
+        assert!((by(by(40.0, track * 3.0), -track / 10.0) - 90.0).abs() < 1e-9);
+        // Only sliders can be grabbed.
+        assert!(text_layer(3, 0, 0).grab_slider(0, 1, 500.0).is_none());
     }
 
     #[test]
